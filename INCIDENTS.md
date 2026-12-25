@@ -12,3 +12,13 @@
   - Expected: `Date: 2026-12-24`, `Start: 2026-12-23T18:30:00.000Z`, `End: 2026-12-24T18:29:59.999Z`
 - **Fix implemented:** Updated `start` in `server/lib/digest.js` to include the explicit `+05:30` Asia/Kolkata offset (`new Date(\`${ymd}T00:00:00+05:30\`)`) and updated the adjacent comment so neither boundary depends on the host timezone.
 - **Regression test added:** Added `test/digest.test.js`, which runs `digestWindow(new Date('2026-12-25T03:30:00.000Z'))` in a child Node.js process with `TZ=UTC` (leaving the parent test runner's timezone untouched) and asserts `ymd === '2026-12-24'`, `start === '2026-12-23T18:30:00.000Z'`, and `end === '2026-12-24T18:29:59.999Z'`.
+
+## Bug 2: Leads Today counter sometimes resets to zero on the live site
+
+- **Symptom:** The dashboard's "Leads Today" counter works on a single developer machine, but in production it intermittently resets to `0` or shows inconsistent counts across requests.
+- **Root cause:** In `server/app.js`, `leadsToday` and `counterDay` were stored as in-memory closure variables inside `createApp()`. `POST /api/leads` incremented the local counter and `GET /api/stats` returned that local variable without querying the database or re-checking day rollover. In addition, `counterDay` used `clock().toDateString()`, which depends on the host machine's local timezone rather than IST (`+05:30`). Because production runs on AWS Lambda with multiple concurrent, ephemeral instances (idle copies are frozen and shut down), each instance maintained its own separate counter starting at `0`.
+- **Reproduction:** Create two app instances with `createApp({ db, ... })` sharing the same database. Submit a lead via `POST /api/leads` on instance 1, then call `GET /api/stats` on instance 2. Before the fix, instance 2 returned `{ leadsToday: 0 }` instead of `{ leadsToday: 1 }`.
+- **Fix implemented:** Removed the in-memory `leadsToday` and `counterDay` variables and the counter increment in `POST /api/leads`. Updated `GET /api/stats` in `server/app.js` to query SQLite directly (`SELECT COUNT(*) AS leadsToday FROM leads WHERE created_at >= ? AND created_at <= ?`) using explicit IST (`+05:30`) start and end bounds computed from `clock()`.
+- **Regression test added:** Added `test/stats.test.js` with two tests:
+  1. Verifies that a lead created via `POST /api/leads` on one app instance is reflected when `GET /api/stats` is called on a second app instance sharing the same database.
+  2. Verifies that `GET /api/stats` counts only leads within the current IST calendar day (`2026-12-24T18:30:00.000Z` through `2026-12-25T18:29:59.999Z` for `2026-12-25` IST), excluding leads from the previous and next IST days.
