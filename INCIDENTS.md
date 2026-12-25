@@ -22,3 +22,25 @@
 - **Regression test added:** Added `test/stats.test.js` with two tests:
   1. Verifies that a lead created via `POST /api/leads` on one app instance is reflected when `GET /api/stats` is called on a second app instance sharing the same database.
   2. Verifies that `GET /api/stats` counts only leads within the current IST calendar day (`2026-12-24T18:30:00.000Z` through `2026-12-25T18:29:59.999Z` for `2026-12-25` IST), excluding leads from the previous and next IST days.
+
+## Bug 3: Leads list is slow even with a few hundred leads
+
+- **Symptom:** Loading `GET /api/leads` becomes noticeably slow as the number of leads grows (even with only a few hundred leads).
+- **Root cause:** `GET /api/leads` in `server/app.js` had an **N+1 query** problem. After fetching all visible leads in 1 query, it looped through every lead and ran:
+  - `SELECT name FROM users WHERE id = ?` for each lead with an `owner_id`.
+  - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` for every lead.
+  Because production uses a hosted SQLite service where every query is a ~10 ms network round trip, fetching `N` leads triggered up to `1 + 2N` round trips (plus 1 for `requireUser`), taking seconds for a few hundred leads.
+- **Investigation and evidence:**
+  - `EXPLAIN QUERY PLAN` on the original `notes` count query showed `SCAN notes` (full table scan on every single lead because `notes(lead_id)` has no index).
+  - With 50 leads (25 assigned, 25 unassigned) in the regression test, `GET /api/leads` executed **77 SQL queries** (`1` for `currentUser`, `1` for `leads`, `25` for `users`, `50` for `notes`).
+  - `EXPLAIN QUERY PLAN` on the single `LEFT JOIN` + `GROUP BY` query showed:
+    - `SCAN leads`
+    - `SEARCH users USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`
+    - `BLOOM FILTER ON notes (lead_id=?)`
+    - `SEARCH notes USING AUTOMATIC COVERING INDEX (lead_id=?) LEFT-JOIN`
+    - `USE TEMP B-TREE FOR ORDER BY`
+  - Keeping the raw JSON array response preserves full compatibility with `web/src/LeadList.jsx` and existing tests without introducing breaking pagination changes.
+- **Fix implemented:** Replaced the N+1 loop in `GET /api/leads` (`server/app.js`) with a single SQL query using `LEFT JOIN users`, `LEFT JOIN notes`, `COUNT(notes.id) AS notes_count`, `GROUP BY leads.id`, and `ORDER BY leads.created_at DESC`, preserving `leadScope(req.user)` filtering and the exact response shape. No schema change or new dependency was needed.
+- **Regression tests and results:** Added `test/leads-list.test.js`:
+  1. Verifies with 50 leads (mixed ownership and note counts) that `GET /api/leads` returns all rows ordered by `created_at DESC` with accurate `owner_name` and `notes_count`, and executes `<= 2` queries total (`1` for `currentUser` + `1` for leads list). **Before fix:** failed (`77` queries). **After fix:** passed.
+  2. Verifies that team and ownership scoping for `member` users is preserved.
