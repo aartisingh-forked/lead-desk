@@ -85,3 +85,53 @@
 - **Regression tests and results:** Added `test/migrations.test.js`:
   1. Simulates production (`001`–`003` already applied with 3 pre-migration notes having `content: null` and 1 post-migration note having `content: 'New formatted content'`), runs `migrate(db)`, verifies all 3 notes are backfilled from `body`, verifies the existing non-NULL note is untouched, verifies idempotency on rerun, and verifies `GET /api/leads/:id` and `POST /api/leads/:id/notes` work as expected. **Before fix:** failed (`content: null` on all 3 rows). **After fix:** passed.
   2. Verifies a fresh database applies `001`–`004` cleanly and a rerun applies nothing.
+
+## Bug 6: Some users receive the thank-you message twice and their lead appears twice
+
+- **Symptom:** When users on slow connections tap Send more than once or retry a timed-out request, the same enquiry creates duplicate lead rows and sends duplicate thank-you emails.
+- **Root cause:**
+  1. `leads.submission_id` in `server/migrations/001_init.sql` had **no `UNIQUE` constraint or index**, even though `web/src/EnquiryForm.jsx` already generates and sends a per-submission UUID (`submission_id`).
+  2. `POST /api/leads` in `server/app.js` called `await mailer.send(...)` **before** inserting the lead into SQLite and never checked for duplicate `submission_id` values. Both sequential retries and concurrent requests inserted duplicate rows and sent duplicate emails.
+  3. The existing `outbox` table was only used as a local fake email sink by `createMailer()` — it had no `lead_id`, `status`, or `sent_at` columns for durable delivery or retry tracking.
+- **Reproduction evidence:** Using `test/idempotency.test.js` with a controlled mailer before the fix:
+  - Sequential duplicate `submission_id` returned `201` twice (failed `201 !== 200`).
+  - Three concurrent requests with the same `submission_id` returned `[201, 201, 201]` (failed `[201, 201, 201]` vs `[200, 200, 201]`).
+  - When `mailer.send()` threw on the first request, `leads` count was `0` because the email ran before the insert.
+- **Fix and transactional outbox strategy:**
+  1. Updated forward-only migration `server/migrations/005_unique_submission_id.sql`:
+     - Partial unique index `idx_leads_submission_id` on `leads(submission_id) WHERE submission_id IS NOT NULL` (allows multiple `NULL`s).
+     - Extended `outbox` with `lead_id REFERENCES leads(id)`, `status TEXT NOT NULL DEFAULT 'pending'`, `claimed_at TEXT`, `sent_at TEXT`, and partial unique index `idx_outbox_lead_id` on `outbox(lead_id) WHERE lead_id IS NOT NULL`.
+     - **Migration safety:** Before applying `005_unique_submission_id.sql` in production, run the documented preflight check:
+       ```sql
+       SELECT submission_id, COUNT(*) AS cnt FROM leads WHERE submission_id IS NOT NULL GROUP BY submission_id HAVING cnt > 1;
+       ```
+       Do not automatically delete or merge existing leads; remediate any duplicates manually first.
+  2. Updated `POST /api/leads` in `server/app.js`:
+     - Atomically inserts the lead (`ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`) and its `outbox` job (`status = 'sending'`, `claimed_at = <ISO>`, `sent_at = NULL`) inside a single SQLite transaction.
+     - Concurrent duplicate requests see `status = 'sending'` (or `'sent'`) and return `200 { id }` without sending a second email.
+     - A sequential retry after a failed send atomically claims `status = 'failed' -> 'sending'` with a fresh `claimed_at`, retries delivery, and marks `status = 'sent', sent_at = <ISO>` on success.
+     - On mail failure, `status` is set to `'failed'` and `sent_at` remains `NULL` so the email is never silently lost.
+  3. Updated `server/lib/mailer.js` and production execution paths:
+     - `createMailer().send({ ..., outboxId })` skips inserting a duplicate `outbox` row when delivering an already-queued transactional outbox job (preserving compatibility with `runDigest` and existing tests).
+     - `processPendingOutbox(db, mailer, now, { leaseMs })` performs an **atomic SQLite compare-and-swap claim** (`UPDATE outbox SET status = 'sending', claimed_at = ? WHERE id = ? AND sent_at IS NULL AND (...)`) so two concurrent workers across multiple Lambda instances never send the same job simultaneously.
+     - Jobs left stuck in `status = 'sending'` past the 5-minute lease (`claimed_at <= staleBefore`) are reclaimed safely after a crash; actively sending jobs within the lease are skipped.
+     - Wired into production via the existing scheduled trigger `POST /api/internal/digest` (sweeps pending outbox jobs before sending the daily digest) and exposed on demand via `POST /api/internal/outbox`.
+  4. Protected both internal endpoints (`POST /api/internal/digest` and `POST /api/internal/outbox`) with `requireInternal` middleware in `server/app.js`:
+     - No API Gateway, Lambda, reverse-proxy, or scheduler config exists in the repository to verify network-level isolation.
+     - Checks `x-internal-token` against `INTERNAL_API_TOKEN` using `crypto.timingSafeEqual`.
+     - Fails closed with `503` when `INTERNAL_API_TOKEN` is not configured and returns `401` on missing/invalid tokens.
+     - Covered by `test/internal-auth.test.js`.
+- **Email delivery guarantees and limitations:**
+  - Lead creation and outbox job creation are **atomic** and guaranteed **at-most-once** per non-NULL `submission_id` across concurrent requests and multiple Lambda instances.
+  - Because a remote email provider cannot participate in the SQLite transaction, delivery is **at-least-once** rather than true exactly-once: if the process crashes after the provider accepts the email but before `sent_at` is updated, retrying (after lease expiry) can send a duplicate unless the email provider supports idempotency keys.
+  - Note: without an extra frequent scheduler (e.g., every 1–5 minutes hitting `POST /api/internal/outbox`), interrupted jobs are retried either on the next user retry or on the daily 9:00 AM IST `POST /api/internal/digest` trigger.
+- **Regression tests and results:** Updated `test/idempotency.test.js` (9/9 passed):
+  - Sequential duplicate `submission_id` (`201` then `200`, 1 lead, 1 `sent` outbox job, 1 send).
+  - Concurrent duplicate `submission_id` (3 parallel requests → `[200, 200, 201]`, 1 lead, 1 `sent` outbox job, 1 send).
+  - Different and omitted `submission_id` values still create separate leads and outbox jobs.
+  - Email failure leaves job `'failed'` (`sent_at = null`); retry delivers it (`status = 'sent'`), no duplicate lead, third attempt does not re-send.
+  - `processPendingOutbox()` delivers interrupted `'pending'` jobs once and skips already-sent jobs on rerun.
+  - Stale `'sending'` job recovery reclaims jobs past the lease while skipping actively sending jobs within the lease.
+  - Two concurrent `processPendingOutbox()` workers send the same pending job only once.
+  - `POST /api/internal/outbox` recovers a failed job and skips it on subsequent runs.
+  - Invalid submission (`400`) creates neither lead nor outbox job.

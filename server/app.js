@@ -1,5 +1,6 @@
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
-import { createMailer } from './lib/mailer.js';
+import { createMailer, processPendingOutbox } from './lib/mailer.js';
 import { leadScope } from './lib/access.js';
 import { runDigest } from './lib/digest.js';
 
@@ -14,7 +15,12 @@ function istDayBounds(now) {
   };
 }
 
-export function createApp({ db, mailer = createMailer(db), clock = () => new Date() } = {}) {
+export function createApp({
+  db,
+  mailer = createMailer(db),
+  clock = () => new Date(),
+  internalToken = process.env.INTERNAL_API_TOKEN,
+} = {}) {
   const app = express();
   app.use(express.json());
 
@@ -31,6 +37,19 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     next();
   }
 
+  function requireInternal(req, res, next) {
+    if (!internalToken) {
+      return res.status(503).json({ error: 'Internal API token not configured' });
+    }
+    const provided = req.get('x-internal-token') ?? '';
+    const expectedBuf = Buffer.from(internalToken);
+    const providedBuf = Buffer.from(provided);
+    if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    next();
+  }
+
   app.get('/api/health', (req, res) => res.json({ ok: true }));
 
   app.get('/api/users', (req, res) => {
@@ -44,18 +63,81 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    const trimmedMessage = message.trim();
+    const emailSubject = 'Thanks for your enquiry';
+    const emailBody = `Hi ${trimmedName}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`;
 
-    await mailer.send({
-      to: email,
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    let leadId;
+    let inserted = false;
+    let outboxJob = null;
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    db.exec('BEGIN');
+    try {
+      if (submissionId) {
+        const result = db
+          .prepare(
+            `INSERT INTO leads (name, email, phone, message, team, submission_id)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
+          )
+          .run(trimmedName, trimmedEmail, phone ?? null, trimmedMessage, leadTeam, submissionId);
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+        if (result.changes === 1) {
+          leadId = Number(result.lastInsertRowid);
+          inserted = true;
+        } else {
+          leadId = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId).id;
+        }
+      } else {
+        const result = db
+          .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, NULL)')
+          .run(trimmedName, trimmedEmail, phone ?? null, trimmedMessage, leadTeam);
+        leadId = Number(result.lastInsertRowid);
+        inserted = true;
+      }
+
+      const nowIso = clock().toISOString();
+      if (inserted) {
+        const outboxRes = db
+          .prepare("INSERT INTO outbox (to_addr, subject, body, lead_id, status, claimed_at) VALUES (?, ?, ?, ?, 'sending', ?)")
+          .run(trimmedEmail, emailSubject, emailBody, leadId, nowIso);
+        outboxJob = { id: Number(outboxRes.lastInsertRowid), to_addr: trimmedEmail, subject: emailSubject, body: emailBody };
+      } else {
+        // Retry a previously failed outbox job, but do not double-send if already sending or sent.
+        const claimed = db
+          .prepare("UPDATE outbox SET status = 'sending', claimed_at = ? WHERE lead_id = ? AND sent_at IS NULL AND status = 'failed'")
+          .run(nowIso, leadId);
+        if (claimed.changes === 1) {
+          outboxJob = db.prepare('SELECT id, to_addr, subject, body FROM outbox WHERE lead_id = ?').get(leadId);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (!outboxJob) {
+      return res.status(200).json({ id: leadId });
+    }
+
+    try {
+      await mailer.send({
+        to: outboxJob.to_addr,
+        subject: outboxJob.subject,
+        body: outboxJob.body,
+        outboxId: outboxJob.id,
+      });
+      db.prepare("UPDATE outbox SET status = 'sent', sent_at = ? WHERE id = ?").run(new Date().toISOString(), outboxJob.id);
+    } catch (err) {
+      db.prepare("UPDATE outbox SET status = 'failed' WHERE id = ?").run(outboxJob.id);
+      throw err;
+    }
+
+    res.status(inserted ? 201 : 200).json({ id: leadId });
   });
 
   app.get('/api/stats', (req, res) => {
@@ -118,8 +200,15 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   });
 
   // Called by the scheduler every morning at 9:00 AM IST.
-  app.post('/api/internal/digest', async (req, res) => {
-    res.json(await runDigest(db, mailer, clock()));
+  app.post('/api/internal/digest', requireInternal, async (req, res) => {
+    const outbox = await processPendingOutbox(db, mailer, clock());
+    const digest = await runDigest(db, mailer, clock());
+    res.json({ ...digest, outbox });
+  });
+
+  // On-demand/scheduled sweep for unsent transactional outbox jobs.
+  app.post('/api/internal/outbox', requireInternal, async (req, res) => {
+    res.json(await processPendingOutbox(db, mailer, clock()));
   });
 
   return app;
