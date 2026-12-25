@@ -66,3 +66,22 @@
   - `GET /api/leads`: Sales manager, Accounts manager, admin, and Sales/Accounts members.
   - `GET /api/leads/:id`: cross-team and cross-owner denial (`404`) and allowed reads (`200`) for admin, manager, and member.
   - `POST /api/leads/:id/notes`: cross-team and cross-owner denial (`404`, no note inserted) and allowed note creation (`201`) for admin, manager, and member.
+
+## Bug 5: Notes on every lead became empty after the latest database migration
+
+- **Symptom:** After migration `003_notes_content.sql` ran, existing notes on every lead displayed as empty (`text: null`) in `GET /api/leads/:id`.
+- **Root cause:** `server/migrations/003_notes_content.sql` added a new nullable `content` column and then ran:
+  ```sql
+  UPDATE notes SET content = body WHERE content IS NOT NULL;
+  ```
+  Because newly added `content` values default to `NULL`, `WHERE content IS NOT NULL` matched zero existing rows. `GET /api/leads/:id` in `server/app.js` reads `notes.content AS text`, so all pre-migration notes appeared empty even though their original text remained intact in `notes.body`.
+- **Reproduction:** In an isolated in-memory SQLite DB, apply `001_init.sql` and `002_notes.sql`, insert leads and notes into `body`, then apply `003_notes_content.sql`. Inspecting `notes` confirmed all 3 pre-migration rows had `content: null` while `body` still contained the original text (`'Called customer'`, `'Sent proposal'`, `'Follow up Monday'`).
+- **Data-preservation strategy:** Because `001`–`003` have already been applied in production and recorded in `schema_migrations`, `003_notes_content.sql` must **not** be edited (the migration runner skips already-applied files). All original note text is still safely stored in `notes.body`, so no data was lost.
+- **Fix and migration details:** Added a new forward-only migration `server/migrations/004_backfill_notes_content.sql`:
+  ```sql
+  UPDATE notes SET content = body WHERE content IS NULL;
+  ```
+  It only populates rows where `content IS NULL`, never overwrites newer notes with non-NULL `content`, is idempotent, and is tracked by `schema_migrations`.
+- **Regression tests and results:** Added `test/migrations.test.js`:
+  1. Simulates production (`001`–`003` already applied with 3 pre-migration notes having `content: null` and 1 post-migration note having `content: 'New formatted content'`), runs `migrate(db)`, verifies all 3 notes are backfilled from `body`, verifies the existing non-NULL note is untouched, verifies idempotency on rerun, and verifies `GET /api/leads/:id` and `POST /api/leads/:id/notes` work as expected. **Before fix:** failed (`content: null` on all 3 rows). **After fix:** passed.
+  2. Verifies a fresh database applies `001`–`004` cleanly and a rerun applies nothing.
