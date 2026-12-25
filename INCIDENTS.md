@@ -44,3 +44,25 @@
 - **Regression tests and results:** Added `test/leads-list.test.js`:
   1. Verifies with 50 leads (mixed ownership and note counts) that `GET /api/leads` returns all rows ordered by `created_at DESC` with accurate `owner_name` and `notes_count`, and executes `<= 2` queries total (`1` for `currentUser` + `1` for leads list). **Before fix:** failed (`77` queries). **After fix:** passed.
   2. Verifies that team and ownership scoping for `member` users is preserved.
+
+## Bug 4: Sales manager can see Accounts team's leads
+
+- **Symptom:** A Sales manager calling `GET /api/leads` sees leads belonging to the Accounts team (and likewise, an Accounts manager sees Sales leads). Additionally, `GET /api/leads/:id` and `POST /api/leads/:id/notes` allowed any authenticated user to read or add notes to another team's lead by ID.
+- **Root cause:**
+  1. In `server/lib/access.js`, `leadScope(user)` grouped `manager` with `admin` (`if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };`), omitting the team filter for managers.
+  2. In `server/app.js`, `GET /api/leads/:id` and `POST /api/leads/:id/notes` queried `leads` only by `id` without applying `leadScope(req.user)`.
+- **Reproduction:**
+  - `GET /api/leads` as Sales manager returned all 7 leads (including all 3 Accounts leads); as Accounts manager returned all 7 leads (including all 4 Sales leads).
+  - `GET /api/leads/:id` as Sales manager on an Accounts lead ID returned `200` (before fix) instead of `404`.
+  - `POST /api/leads/:id/notes` as Sales manager on an Accounts lead ID returned `201` (before fix) instead of `404`.
+- **Fix implemented:**
+  1. Split the `manager` branch out of the `admin` check in `server/lib/access.js`:
+     ```js
+     if (user.role === 'admin') return { where: '1 = 1', params: [] };
+     if (user.role === 'manager') return { where: 'leads.team = ?', params: [user.team] };
+     ```
+  2. Added `findVisibleLead(user, leadId)` in `server/app.js` using `WHERE leads.id = ? AND (${scope.where})` and reused it in both `GET /api/leads/:id` and `POST /api/leads/:id/notes`. Out-of-scope leads return `404 { error: 'Lead not found' }`, matching the existing missing-lead response without leaking existence.
+- **Regression tests added:** Added `test/access.test.js` covering:
+  - `GET /api/leads`: Sales manager, Accounts manager, admin, and Sales/Accounts members.
+  - `GET /api/leads/:id`: cross-team and cross-owner denial (`404`) and allowed reads (`200`) for admin, manager, and member.
+  - `POST /api/leads/:id/notes`: cross-team and cross-owner denial (`404`, no note inserted) and allowed note creation (`201`) for admin, manager, and member.
